@@ -46,89 +46,49 @@ Make sure `nvcc --version` matches your PyTorch CUDA version (e.g. CUDA 12.1 for
 
 ### 2.2 Eigen 3.4
 
-```bash
-wget https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.zip
-unzip eigen-3.4.0.zip -d thirdparty
-```
-
-DPVO's CUDA extensions (`cuda_ba`, `lietorch_backends`) include Eigen from `thirdparty/eigen-3.4.0`.
+Eigen 3.4 is vendored under `thirdparty/eigen-3.4.0/` — no download needed. DPVO's CUDA extensions (`cuda_ba`, `lietorch_backends`) include Eigen from this path automatically via `setup.py`.
 
 ---
 
 ## 3. Build GTSAM (with Python bindings)
 
-DPVIO **requires GTSAM ≥ 4.2** because it uses `CombinedImuFactor`, `PreintegratedCombinedMeasurements`, `LevenbergMarquardt`, and a custom `marginalizeOut` extension.
+DPVIO **requires GTSAM ≥ 4.2** because it uses `CombinedImuFactor`, `PreintegratedCombinedMeasurements`, `LevenbergMarquardt`, and a custom `marginalizeOut` extension for sliding-window marginalization.
 
-### 3.1 Install GTSAM C++ (with Python wrapper)
+The GTSAM source (already patched with DPVIO's `marginalizeOut`) and Eigen 3.4 are **vendored inside this repo** under `thirdparty/`, so you do **not** need to clone GTSAM separately or apply any patch.
 
-```bash
-# pick a version — 4.2 series is known to work with this fork
-git clone --branch 4.2 https://github.com/borglab/gtsam.git
-cd gtsam
+### 3.1 Build GTSAM + Python wrapper
 
-mkdir -p build && cd build
-
-# Configure: build Python wrapper, shared libs, no examples/tests to save time
-cmake .. \
-    -DGTSAM_BUILD_PYTHON=ON \
-    -DGTSAM_BUILD_EXAMPLES_ALWAYS=OFF \
-    -DGTSAM_BUILD_TESTS=OFF \
-    -DGTSAM_WITH_TBB=OFF \
-    -DGTSAM_USE_SYSTEM_EIGEN=OFF \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX=/usr/local
-
-make -j$(nproc)
-sudo make install
-sudo ldconfig
-```
-
-> **Notes**
-> - `GTSAM_USE_SYSTEM_EIGEN=OFF` is recommended so GTSAM uses its bundled Eigen 3.4 — this matches the Eigen version DPVO's CUDA extensions expect.
-> - If you hit Python binding errors, make sure the active `conda` env's Python is the one `cmake` picks up. You may need `-DPYTHON_EXECUTABLE=$(which python)`.
-
-### 3.2 Install the Python package
-
-After `make install`:
+From the repo root, with the `dpvo` conda env active:
 
 ```bash
-# the Python wheel is generated under gtsam/build/python; install it
-cd python
-pip install .
-```
-
-Verify:
-
-```bash
-python -c "import gtsam; print(gtsam.__version__)"
-# expected: 4.2.x
-```
-
-### 3.3 Custom `marginalizeOut` extension (REQUIRED for DPVIO)
-
-DPVIO uses a **patched** `gtsam.marginalizeOut` that operates on a subset of variables (sliding-window marginalization). This patch is **not** in upstream GTSAM 4.2.
-
-> The patched source lives at `thirdparty/gtsam_patch/CustomMarginalization.cpp` (or equivalent in your local tree). Apply it to `gtsam/gtsam/nonlinear/CustomMarginalization.cpp` **before** running `cmake` + `make`.
-
-Concretely:
-
-```bash
-# from your gtsam source checkout:
-cp /path/to/DPVIO/thirdparty/gtsam_patch/CustomMarginalization.cpp \
-   /path/to/gtsam/gtsam/nonlinear/CustomMarginalization.cpp
-
-# then rebuild
+cd thirdparty/gtsam
+mkdir -p build
 cd build
-make -j$(nproc)
-sudo make install
+cmake .. -DGTSAM_BUILD_PYTHON=1 -DGTSAM_PYTHON_VERSION=3.10.11
+make python-install -j$(nproc)
 ```
 
-Verify the patched function is exposed:
+What this does:
 
-```python
-import gtsam
-print(hasattr(gtsam, "marginalizeOut"))  # must be True
+- `-DGTSAM_BUILD_PYTHON=1` builds the Python wrapper in addition to the C++ library.
+- `-DGTSAM_PYTHON_VERSION=3.10.11` points the wrapper at the conda env's Python (adjust if your patch version differs, e.g. `3.10.13`).
+- `make python-install` both compiles the C++ library and installs the Python bindings into the active environment — no separate `pip install .` step is needed.
+
+### 3.2 Verify
+
+```bash
+python -c "import gtsam; print(gtsam.__version__); print(hasattr(gtsam, 'marginalizeOut'))"
+# expected: 4.2.x
+# expected: True   <-- patched marginalizeOut must be exposed
 ```
+
+If `hasattr(gtsam, 'marginalizeOut')` returns `False`, the vendored source is out of sync with this fork — re-pull and rebuild.
+
+### 3.3 Notes
+
+- **Eigen**: GTSAM uses the Eigen bundled inside `thirdparty/gtsam/gtsam/3rdparty/Eigen`. DPVO's CUDA extensions (`cuda_ba`, `lietorch_backends`) use the separate `thirdparty/eigen-3.4.0`. Both are tracked in this repo.
+- **Build artifacts** (`thirdparty/gtsam/build/`) are git-ignored — feel free to delete them after install to save disk.
+- If `cmake` complains about a missing Python, pass `-DPYTHON_EXECUTABLE=$(which python)` explicitly.
 
 ---
 

@@ -160,7 +160,7 @@ models/*
 datasets/TartanAir.pickle
 datasets/TartanAir
 TartanAirResults
-thirdparty/*
+# thirdparty is now tracked (eigen + gtsam source) — see build-artifact rules below
 
 # Windows WSL artifacts
 *:Zone.Identifier
@@ -181,3 +181,11 @@ logs/
 * - 副本*
 *.bak
 * - 副本.pdf
+
+# GTSAM build artifacts (keep source, ignore build)
+thirdparty/gtsam/build/
+thirdparty/gtsam/**/*.o
+thirdparty/gtsam/**/*.so
+thirdparty/gtsam/**/*.a
+thirdparty/gtsam/python/gtsam/*.so
+thirdparty/gtsam/python/*.egg-info/
