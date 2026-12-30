@@ -161,3 +161,23 @@ datasets/TartanAir.pickle
 datasets/TartanAir
 TartanAirResults
 thirdparty/*
+
+# Windows WSL artifacts
+*:Zone.Identifier
+*:Zone.Identifier:Zone.Identifier
+
+# Editor / OS
+.DS_Store
+*.swp
+*.swo
+
+# Local experiment outputs (keep dir, ignore content)
+saved_trajectories/*.txt
+trajectory_plots/*.pdf
+traj_*.pdf
+logs/
+
+# Backup copies
+* - 副本*
+*.bak
+* - 副本.pdf

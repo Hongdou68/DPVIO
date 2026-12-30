@@ -1,202 +1,378 @@
-# Deep Patch Visual Odometry/SLAM
-This repository contains the source code for our papers:
+# DPVIO — Deep Patch Visual-Inertial Odometry
 
-[Deep Patch Visual Odometry](https://arxiv.org/pdf/2208.04726.pdf)<br/>
-Zachary Teed<sup>\*</sup>, Lahav Lipson<sup>\*</sup>, Jia Deng <sub></sub><br/>
-[Deep Patch Visual SLAM](http://arxiv.org/pdf/2408.01654)<br/>
-Lahav Lipson, Zachary Teed, Jia Deng<br/>
-<a target="_blank" href="https://colab.research.google.com/drive/1VSFGNB7YCveqKF7XNz4RlV9EnfQA3fhQ?usp=sharing">
-  <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/>
-</a><a target="_blank" href="https://github.com/princeton-vl/DPVO_Docker">
-  <img src="https://img.shields.io/badge/Docker-grey?logo=Docker" alt="Open In Colab"/>
-</a>
+DPVIO is a visual-inertial odometry system built on top of [DPVO](https://github.com/princeton-vl/DPVO) (Deep Patch Visual Odometry, Teed et al., NeurIPS 2023) and [DPV-SLAM](https://github.com/princeton-vl/DPV-SLAM) (Lipson et al., ECCV 2024). It extends the monocular deep VO backbone with **on-manifold IMU preintegration** and **VI initialization** via a [GTSAM](https://gtsam.org/) backend, enabling metric-scale trajectory estimation on datasets such as EuRoC MAV and the Intel RealSense D435i.
 
-[<img src="https://i.imgur.com/6ZQPbR1.png?1" width="600">](https://www.youtube.com/watch?v=e5wanf71YFs)
+This repository is a research fork maintained by the DPVIO community. It is **not** the original Princeton-VL release — the VI stack (preintegration, alignment, joint visual-inertial optimization) is added on top of DPVO.
 
-```
-@article{teed2023deep,
-   title={Deep Patch Visual Odometry},
-   author={Teed, Zachary and Lipson, Lahav and Deng, Jia},
-   journal={Advances in Neural Information Processing Systems},
-   year={2023}
- }
-```
-```
-@inproceedings{lipson2024deep,
-    author={Lipson, Lahav and Teed, Zachary and Deng, Jia},
-    title={{Deep Patch Visual SLAM}},
-    booktitle={European Conference on Computer Vision},
-    year={2024}
-}
-```
-## Setup and Installation
-The code was tested on Ubuntu 20/22 and Cuda 11/12.</br>
+## Features
 
-Clone the repo
+- **Deep learned patch-based VO** (DPVO backbone): learned feature matching + GPU bundle adjustment.
+- **IMU preintegration**: `PreintegratedCombinedMeasurements` from GTSAM, with bias propagation.
+- **VI initialization**: linear alignment of visual-only trajectory with IMU preintegration to recover scale, gravity direction, and initial gyro bias (`init_VI` / `VisualIMUAlignment`).
+- **Joint VI optimization**: `CombinedImuFactor` + custom `HessianFactor` (visual BA linearization) inside a `LevenbergMarquardt` graph, with sliding-window marginalization via a custom `marginalizeOut`.
+- **Live D435i support**: `demo-d435i.py` + `get_d435i_data.py` stream stereo infrared + IMU from a RealSense camera (typically bridged over ZMQ on WSL2).
+- **Real-time visualization**: OpenCV window with 2D top-down trajectory + live XYZ readout, optional trajectory plots saved to PDF.
+
+---
+
+## 1. Hardware / OS Support
+
+Tested on:
+
+- Ubuntu 20.04 / 22.04 (native)
+- WSL2 on Windows 11 (D435i bridged via `usbipd-win` — see note below)
+- CUDA 11.8 / 12.1, cuDNN 8.x
+- Python 3.10, PyTorch 2.3.1
+
+> **WSL2 + D435i note**: the IMU (HID interrupt endpoint) is **not** reliably forwarded by `usbipd-win` in early 2.x releases. The recommended setup is to run the RealSense capture on Windows (using `pyrealsense2`) and stream frames + IMU over ZMQ to the DPVIO process running inside WSL2. See `get_d435i_data.py` for the receiver side; the Windows-side sender is out-of-tree but is a 30-line `pyrealsense2` PUB script.
+
+---
+
+## 2. Prerequisites
+
+### 2.1 System packages (Ubuntu)
+
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+    build-essential cmake git wget unzip \
+    libgtk-3-dev libglew-dev libssl-dev \
+    libopencv-dev \
+    python3-dev python3-pip \
+    nvidia-cuda-toolkit   # or use the official CUDA installer
 ```
-git clone https://github.com/princeton-vl/DPVO.git --recursive
-cd DPVO
+
+Make sure `nvcc --version` matches your PyTorch CUDA version (e.g. CUDA 12.1 for `pytorch-cuda=12.1`).
+
+### 2.2 Eigen 3.4
+
+```bash
+wget https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.zip
+unzip eigen-3.4.0.zip -d thirdparty
 ```
-Create and activate the dpvo anaconda environment
+
+DPVO's CUDA extensions (`cuda_ba`, `lietorch_backends`) include Eigen from `thirdparty/eigen-3.4.0`.
+
+---
+
+## 3. Build GTSAM (with Python bindings)
+
+DPVIO **requires GTSAM ≥ 4.2** because it uses `CombinedImuFactor`, `PreintegratedCombinedMeasurements`, `LevenbergMarquardt`, and a custom `marginalizeOut` extension.
+
+### 3.1 Install GTSAM C++ (with Python wrapper)
+
+```bash
+# pick a version — 4.2 series is known to work with this fork
+git clone --branch 4.2 https://github.com/borglab/gtsam.git
+cd gtsam
+
+mkdir -p build && cd build
+
+# Configure: build Python wrapper, shared libs, no examples/tests to save time
+cmake .. \
+    -DGTSAM_BUILD_PYTHON=ON \
+    -DGTSAM_BUILD_EXAMPLES_ALWAYS=OFF \
+    -DGTSAM_BUILD_TESTS=OFF \
+    -DGTSAM_WITH_TBB=OFF \
+    -DGTSAM_USE_SYSTEM_EIGEN=OFF \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr/local
+
+make -j$(nproc)
+sudo make install
+sudo ldconfig
 ```
+
+> **Notes**
+> - `GTSAM_USE_SYSTEM_EIGEN=OFF` is recommended so GTSAM uses its bundled Eigen 3.4 — this matches the Eigen version DPVO's CUDA extensions expect.
+> - If you hit Python binding errors, make sure the active `conda` env's Python is the one `cmake` picks up. You may need `-DPYTHON_EXECUTABLE=$(which python)`.
+
+### 3.2 Install the Python package
+
+After `make install`:
+
+```bash
+# the Python wheel is generated under gtsam/build/python; install it
+cd python
+pip install .
+```
+
+Verify:
+
+```bash
+python -c "import gtsam; print(gtsam.__version__)"
+# expected: 4.2.x
+```
+
+### 3.3 Custom `marginalizeOut` extension (REQUIRED for DPVIO)
+
+DPVIO uses a **patched** `gtsam.marginalizeOut` that operates on a subset of variables (sliding-window marginalization). This patch is **not** in upstream GTSAM 4.2.
+
+> The patched source lives at `thirdparty/gtsam_patch/CustomMarginalization.cpp` (or equivalent in your local tree). Apply it to `gtsam/gtsam/nonlinear/CustomMarginalization.cpp` **before** running `cmake` + `make`.
+
+Concretely:
+
+```bash
+# from your gtsam source checkout:
+cp /path/to/DPVIO/thirdparty/gtsam_patch/CustomMarginalization.cpp \
+   /path/to/gtsam/gtsam/nonlinear/CustomMarginalization.cpp
+
+# then rebuild
+cd build
+make -j$(nproc)
+sudo make install
+```
+
+Verify the patched function is exposed:
+
+```python
+import gtsam
+print(hasattr(gtsam, "marginalizeOut"))  # must be True
+```
+
+---
+
+## 4. Build DPVIO
+
+### 4.1 Create the conda environment
+
+```bash
 conda env create -f environment.yml
 conda activate dpvo
 ```
 
-Next install the DPVO package
+`environment.yml` pins:
+
+- Python 3.10
+- PyTorch 2.3.1 + CUDA 12.1
+- `pytorch-scatter`, `torchvision`
+- `evo`, `opencv-python`, `yacs`, `pypose`, `kornia`, `numba`, `einops`
+
+### 4.2 Install the DPVO CUDA extensions
+
 ```bash
-wget https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.zip
-unzip eigen-3.4.0.zip -d thirdparty
-
-# install DPVO
+# from the repo root, with conda env active
 pip install .
-
-# download models and data (~2GB)
-./download_models_and_data.sh
 ```
 
+This builds three CUDA extensions defined in `setup.py`:
 
-### Recommended - Install the Pangolin Viewer
-Note: You will need to have CUDA 11 and CuDNN installed on your system.
+| Extension | Sources | Purpose |
+|---|---|---|
+| `cuda_corr` | `dpvo/altcorr/correlation.cpp` + `correlation_kernel.cu` | learned patch correlation |
+| `cuda_ba` | `dpvo/fastba/ba.cpp` + `ba_cuda.cu` + `block_e.cu` | GPU bundle adjustment |
+| `lietorch_backends` | `dpvo/lietorch/src/lietorch.cpp` + `lietorch_gpu.cu` + `lietorch_cpu.cpp` | SE(3)/SO(3) Lie group ops |
 
-1. Step 1: Install Pangolin (need the custom version included with the repo)
+If the build fails with "nvcc not found", make sure `CUDA_HOME` is set:
+
+```bash
+export CUDA_HOME=/usr/local/cuda-12.1
+export PATH=$CUDA_HOME/bin:$PATH
 ```
+
+### 4.3 (Optional) Pangolin viewer
+
+For the real-time 3D reconstruction window (separate from the OpenCV trajectory plot):
+
+```bash
 ./Pangolin/scripts/install_prerequisites.sh recommended
 mkdir Pangolin/build && cd Pangolin/build
 cmake ..
 make -j8
 sudo make install
 cd ../..
-```
 
-2. Step 2: Install the viewer
-```bash
 pip install ./DPViewer
 ```
 
-For installation issues, our [Docker Image](https://github.com/princeton-vl/DPVO_Docker) supports the visualizer.
+### 4.4 Download pretrained model + sample data
 
-### Classical Backend (optional)
-
-We provide a classical backend for closing very large loops, which requires extra installation.
-
-Step 1. Install the OpenCV C++ API. On Ubuntu, you can use
 ```bash
-sudo apt-get install -y libopencv-dev
-```
-Step 2. Install DBoW2
-```bash
-cd DBoW2
-mkdir -p build && cd build
-cmake .. # tested with cmake 3.22.1 and gcc/cc 11.4.0 on Ubuntu
-make # tested with GNU Make 4.3
-sudo make install
-cd ../..
+./download_models_and_data.sh
+# produces: dpvo.pth, datasets/TartanAir.pickle, movies/...
 ```
 
-Step 3. Install the image retrieval
+The pretrained `dpvo.pth` weights are the **original Princeton-VL** VO checkpoint; the VI layers (preintegration, alignment) are learned-free (analytic GTSAM factors).
+
+---
+
+## 5. Running DPVIO
+
+### 5.1 EuRoC MAV (offline, recommended first test)
+
+Download a sequence in ASL format, e.g. `V1_01_easy`:
+
 ```bash
-pip install ./DPRetrieval
+# expected layout:
+# datasets/V1_01_easy/mav0/
+#   cam0/data.csv + data/
+#   imu0/data.csv
+#   state_groundtruth_estimate0/data.csv
 ```
 
-## Demos
-DPVO can be run on any video or image directory with a single command. Note you will need to have installed DPViewer to visualize the reconstructions in real-time. You can also save the completed reconstructions and view them in COLMAP. The pretrained models can be downloaded from google drive [models.zip](https://drive.google.com/file/d/1dRqftpImtHbbIPNBIseCv9EvrlHEnjhX/view?usp=sharing) if you have not already run the download script. 
-
+Run:
 
 ```bash
 python demo.py \
-    --imagedir=<path to image directory or video> \
-    --calib=<path to calibration file> \
-    --viz # enable visualization
-    --plot # save trajectory plot
-    --save_ply # save point cloud as a .ply file
-    --save_trajectory # save the predicted trajectory as .txt in TUM format
-    --save_colmap # save point cloud + trajectory in the standard COLMAP text format
+    --imagedir=datasets/V1_01_easy/mav0/ \
+    --calib=calib/euroc.txt \
+    --config=config/EUROC.yaml \
+    --stride=2 \
+    --viz_traj \
+    --save_trajectory \
+    --plot
 ```
 
-### iPhone
+Key flags:
+
+| Flag | Effect |
+|---|---|
+| `--config=config/EUROC.yaml` | loads IMU noise sigmas + `Ti1c` extrinsic (body→cam0) |
+| `--stride=2` | process every other image (EuRoC is 20 Hz → 10 Hz effective) |
+| `--viz_traj` | OpenCV window: 2D trajectory + live XYZ readout |
+| `--save_trajectory` | writes `saved_trajectories/result.txt` in TUM format |
+| `--plot` | saves `trajectory_plots/<name>.pdf` |
+
+### 5.2 Evaluate ATE against EuRoC ground truth
+
 ```bash
+evo_ape euroc \
+    datasets/V1_01_easy/mav0/state_groundtruth_estimate0/data.csv \
+    saved_trajectories/result.txt \
+    -a -v --plot_mode xyz
+```
+
+`-a` enables Umeyama alignment (rotation + translation + scale). On a healthy VI init, scale should land within 5% of 1.0.
+
+### 5.3 RealSense D435i (live)
+
+Two processes are involved:
+
+1. **Windows side (sender)**: run a `pyrealsense2` PUB script that captures `infrared 1`, `infrared 2`, `gyro`, `accel` and publishes them as ZMQ messages (pickle-serialized tuples `(kind, ts_s, data)`).
+2. **WSL2 side (receiver)**: `demo-d435i.py` uses `D435iLiveStream` (defined in `get_d435i_data.py`) to subscribe, sync IMU to image timestamps, and feed `DPVO`.
+
+Run the receiver:
+
+```bash
+python demo-d435i.py \
+    --calib=calib/D435i.txt \
+    --config=config/D435I.yaml \
+    --viz_traj
+```
+
+Config notes:
+
+- `config/D435I.yaml` sets `Ti1c` to the D435i body→cam0 extrinsic (≈ identity with a small offset) and **`ENALBE_INV: True`** because most D435i calibration files ship `T_cam_imu`.
+- `calib/D435i.txt` is `fx fy cx cy [distortion]`.
+
+### 5.4 Other datasets (inherited from DPVO)
+
+```bash
+# TartanAir
+python demo.py --imagedir=<path to image_left> --calib=calib/tartan.txt --stride=1 --plot --viz
+
+# iPhone video
 python demo.py --imagedir=movies/IMG_0492.MOV --calib=calib/iphone.txt --stride=5 --plot --viz
 ```
 
-### TartanAir
-Download a sequence from [TartanAir](https://theairlab.org/tartanair-dataset/) (several samples are availabe from download directly from the webpage)
-```bash
-python demo.py --imagedir=<path to image_left> --calib=calib/tartan.txt --stride=1 --plot --viz
+---
+
+## 6. Configuration Reference
+
+`config/EUROC.yaml` (and `D435I.yaml`) controls both VO and VI behavior:
+
+```yaml
+# --- VO ---
+PATCHES_PER_FRAME: 96        # learned patches per frame (higher = more accurate, slower)
+REMOVAL_WINDOW: 22
+OPTIMIZATION_WINDOW: 10
+PATCH_LIFETIME: 13
+KEYFRAME_THRESH: 15.0        # keyframe selection threshold
+MOTION_MODEL: 'DAMPED_LINEAR'
+MOTION_DAMPING: 0.5
+MIXED_PRECISION: True
+
+# --- VI ---
+ENALBE_IMU: True             # master switch for IMU preintegration
+Ti1c: [...]                  # 4x4 body→cam0 extrinsic (row-major)
+ENALBE_INV: False            # set True if your calibration is T_cam_imu
+accel_noise_sigma: 2.0000e-3
+gyro_noise_sigma: 1.6968e-4
+accel_bias_sigma: 3.0000e-3
+gyro_bias_sigma: 1.9393e-5
 ```
 
-### EuRoC
-Download a sequence from [EuRoC](https://projects.asl.ethz.ch/datasets/doku.php?id=kmavvisualinertialdatasets) (download ASL format)
-```bash
-python demo.py --imagedir=<path to mav0/cam0/data/> --calib=calib/euroc.txt --stride=2 --plot --viz
+The noise sigmas above are the **EuRoC ADIS16448** values. For D435i (BMI055), use the manufacturer's datasheet values (typically `gyro_noise ≈ 1.7e-2`, `accel_noise ≈ 9.8e-2` — order-of-magnitude larger).
+
+---
+
+## 7. Repository Layout
+
+```
+DPVIO/
+├── demo.py                 # offline demo (EuRoC / TartanAir / iPhone)
+├── demo-d435i.py           # live D435i demo (ZMQ receiver)
+├── get_d435i_data.py      # D435iLiveStream: ZMQ SUB + IMU/image sync
+├── evaluate_euroc.py       # EuRoC ATE evaluation loop
+├── environment.yml        # conda env spec
+├── setup.py                # CUDA extension build (cuda_corr, cuda_ba, lietorch)
+├── calib/                  # camera intrinsics for various datasets
+├── config/                 # EUROC.yaml, D435I.yaml, default.yaml
+├── datasets/               # ground-truth trajectories (EuRoC)
+├── dpvo/
+│   ├── dpvo.py             # main VIO class (init_VI, VisualIMUAlignment, __run_DBA)
+│   ├── multi_sensor.py     # MultiSensorState: IMU preintegration bookkeeping
+│   ├── stream.py            # image / IMU dataset readers
+│   ├── fastba/             # GPU BA (CUDA) + BAFactor
+│   ├── lietorch/           # SE(3)/SO(3) Lie group ops
+│   ├── altcorr/            # learned patch correlation
+│   ├── geoFunc/            # gravity alignment, rotation helpers
+│   └── loop_closure/       # DPV-SLAM loop closure (optional)
+├── DPViewer/               # Pangolin-based 3D viewer (optional)
+└── DPRetrieval/            # DBoW2 image retrieval (optional)
 ```
 
-## SLAM Backends
-To run DPVO with a SLAM backend (i.e., DPV-SLAM), add
-```bash
---opts LOOP_CLOSURE True
-```
-to any `evaluate_X.py` script or to `demo.py`
+---
 
-If installed, the classical backend can also be enabled using 
-```
---opts CLASSIC_LOOP_CLOSURE True
-```
+## 8. Troubleshooting
 
-## Evaluation
-We provide evaluation scripts for TartanAir, EuRoC, TUM-RGBD and ICL-NUIM. Up to date result logs on these datasets can be found in the `logs` directory.
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| `import gtsam` fails | GTSAM not installed or Python wrapper missing | redo step 3.2 |
+| `AttributeError: module 'gtsam' has no attribute 'marginalizeOut'` | custom patch not applied | apply `CustomMarginalization.cpp` patch, rebuild GTSAM |
+| `nvcc not found` during `pip install .` | CUDA_HOME unset | `export CUDA_HOME=/usr/local/cuda-12.1` |
+| Scale collapses to ~0.05 after VI init | IMU noise sigmas wrong, or `Ti1c` flipped | check `ENALBE_INV`, swap extrinsic direction |
+| D435i IMU never arrives in WSL2 | usbipd interrupt endpoint dropped | run capture on Windows, stream via ZMQ |
+| Trajectory drifts immediately after init | `ba` / `bg` exploded | print `state.bg` / `state.ba` after first VI optimization; check gravity alignment |
+| OpenCV window freezes | `cv2.waitKey(1)` not called | make sure `--viz_traj` is set |
 
-### TartanAir:
-Results on the validation split and test set can be obtained with the command:
-```
-python evaluate_tartan.py --trials=5 --split=validation --plot --save_trajectory
-```
+---
 
-### EuRoC:
-```
-python evaluate_euroc.py --trials=5 --plot --save_trajectory
-```
+## 9. Citations
 
-### TUM-RGBD:
-```
-python evaluate_tum.py --trials=5 --plot --save_trajectory
-```
+If you use this code, please cite the original DPVO / DPV-SLAM papers:
 
-### ICL-NUIM:
-```
-python evaluate_icl_nuim.py --trials=5 --plot --save_trajectory
-```
+```bibtex
+@article{teed2023deep,
+  title={Deep Patch Visual Odometry},
+  author={Teed, Zachary and Lipson, Lahav and Deng, Jia},
+  journal={Advances in Neural Information Processing Systems},
+  year={2023}
+}
 
-### KITTI:
-```
-python evaluate_kitti.py --trials=5 --plot --save_trajectory
+@inproceedings{lipson2024deep,
+  author={Lipson, Lahav and Teed, Zachary and Deng, Jia},
+  title={{Deep Patch Visual SLAM}},
+  booktitle={European Conference on Computer Vision},
+  year={2024}
+}
 ```
 
-## Training
-Make sure you have run `./download_models_and_data.sh`. Your directory structure should look as follows
+The VI extension (preintegration, alignment, joint optimization on top of DPVO) is an independent research contribution — cite this repository if you build on it.
 
-```Shell
-├── datasets
-    ├── TartanAir.pickle
-    ├── TartanAir
-        ├── abandonedfactory
-        ├── abandonedfactory_night
-        ├── ...
-        ├── westerndesert
-    ...
-```
+## 10. Acknowledgements
 
-To train (log files will be written to `runs/<your name>`). Model will be run on the validation split every 10k iterations
-```
-python train.py --steps=240000 --lr=0.00008 --name=<your name>
-```
-
-## Change Log
-* **Aug 2022**: Initial release
-* **Sep 2022**: Add link to docker
-* **Mar 2023**: Google Colab, TUM + ICL-NUIM evaluation code, flags for saving output
-* **July 2024**: Add DPV-SLAM. Update output-saving utilities.
-
-
-## Acknowledgements
-* Our Viewer is adapted from DSO.
+- DPVO / DPV-SLAM: Princeton Vision & Learning Lab (Zachary Teed, Lahav Lipson, Jia Deng)
+- GTSAM: Borg Lab (Frank Dellaert et al.)
+- EuRoC MAV dataset: ASL ETH Zürich
+- Intel RealSense D435i: Intel

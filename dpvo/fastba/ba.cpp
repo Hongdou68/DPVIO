@@ -6,6 +6,8 @@
 #include <Eigen/Core>
 #include <Eigen/Sparse>
 
+#include "BAFactor.h"
+
 
 std::vector<torch::Tensor> cuda_ba(
     torch::Tensor poses,
@@ -186,4 +188,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("reproject", &reproject, "temporal neighboor indicies");
   m.def("solve_system", &solve_system, "temporal neighboor indicies");
 
+  //由于构建BA视觉约束因子的(确保绑定了 BAFactor 类)
+  // 正确绑定 BAFactor 类
+  py::class_<BAFactor>(m, "BAFactor")
+      .def(py::init<>())  // 绑定默认构造函数
+      .def("init", &BAFactor::init)  // 绑定 init 方法
+      .def("hessian", &BAFactor::hessian)
+      .def("retract", &BAFactor::retract);//原位更新一下pose与patch用于下一次迭代
+
 }
+
+
